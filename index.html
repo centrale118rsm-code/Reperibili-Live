@@ -563,10 +563,11 @@ const INF_WRITTEN_ABS = { gravidanza:1, maternita:1, 'maternità':1, malattia:1,
 
 // Autisti
 let AUT = { days:{}, repBase:{}, names:[], loadedAt:null };      // dal file Excel
-let autRepOverrides = {};            // "YYYY-MM-DD_slot" -> NOME (portale Richieste)
-let autRepManual = { titolari:{}, fasce:{} };                     // Area Admin
-let autSwaps = {};                   // "YYYY-MM-DD" -> [{a,b}]
-let autBibbia = { autoApplyCambioTurno:false };
+let autRepOverrides = {};            // "YYYY-MM-DD_slot" -> { newDriver, requestId, updatedAt } (portale Richieste)
+let autRepDoc = { turni:{}, cessioni:{} };                        // admin_config/reperibilita (titolari e cessioni del coordinatore)
+let autSwaps = {};                   // "YYYY-MM-DD" -> [{a,b}] cambi turno, oppure [{a,to}] passaggio mattina ⇄ pomeriggio
+let autBibbia = { autoApplyCambioTurno:false, autoSyncReperibilita:true };
+let autAuto = { cfg:{}, done:{} };   // admin_config/automazioni e automazioni_fatte (Area coordinatore › Automatiche)
 let autRep = { tit:{}, days:{} };    // calcolato: titolari base + fasce effettive (per data ISO)
 // Infermieri
 let INF_NS = null;
@@ -818,33 +819,94 @@ function infInterpret(cell, prevCell, iso, customCodes){
   return out;
 }
 
+// ═══ Automatiche (stesse regole dell'app autisti, js/22-automatiche.js) ═══
+// Il coordinatore sceglie quali richieste del portale entrano da sole nei turni. Di base (scelta del
+// 03/12/2026) passano da sole cessioni di reperibilità e cambi turno/riposo; il registro
+// "automazioni_fatte" dice quali sono state annullate ("no"/"annullata") o inserite a mano.
+const AU_DEFAULT_SINCE = { cambio_turno:'2026-12-03T20:40:00.000Z', cambio_riposo:'2026-12-03T20:40:00.000Z' };
+function auTipo(t){ return ((autAuto.cfg || {}).tipi || {})[t] || null; }
+function auOn(t){ const x = auTipo(t); if(x && typeof x.on === 'boolean') return x.on; return t === 'copertura_reperibilita' || t === 'cambio_turno' || t === 'cambio_riposo'; }
+function auSince(t){ const x = auTipo(t); return (x && x.since) || (!(x && typeof x.on === 'boolean') && AU_DEFAULT_SINCE[t]) || ''; }
+function auTs(v){
+  if(!v) return '';
+  try {
+    if(typeof v === 'string') { const d = new Date(v); return isNaN(d) ? v : d.toISOString(); }
+    if(typeof v.toDate === 'function') return v.toDate().toISOString();
+    if(typeof v.seconds === 'number') return new Date(v.seconds * 1000).toISOString();
+  } catch(e) {}
+  return '';
+}
+function auPasses(id, type, ts){
+  const d = id && autAuto.done && autAuto.done[id];
+  if(d && (d.how === 'no' || d.how === 'annullata')) return false;
+  if(d && (d.how === 'mano' || d.how === 'auto')) return true;
+  if(!auOn(type)) return false;
+  const s = auSince(type); ts = auTs(ts);
+  return !s || !ts || ts >= s;
+}
+const auPortalId = rid => !!rid && rid.length >= 15 && !/^(excel|mi-offro|coord)/.test(rid);
+// Caselle effettive degli autisti in un giorno: Excel + cambi turno e passaggi mattina ⇄ pomeriggio.
+function autDayCells(iso){
+  const day = AUT.days[iso]; if(!day) return null;
+  const sw = autSwaps[iso]; if(!sw || !sw.length) return day;
+  const out = Object.assign({}, day);
+  sw.forEach(s => {
+    if(s.to){   // passaggio senza collega: sempre automatico, salvo annullato dal coordinatore
+      const d = s.rid && autAuto.done && autAuto.done[s.rid];
+      if(d && (d.how === 'no' || d.how === 'annullata')) return;
+      const cell = out[s.a]; if(!cell || autInterpret(cell, iso).abs) return;
+      const v = String(cellVal(cell) || '').trim(), i = v.indexOf('/'), base = (i === -1 ? v : v.slice(0, i)).trim(), rest = i === -1 ? '' : v.slice(i);
+      if(!/^[mpMP]$/.test(base) || base.toUpperCase() === s.to) return;
+      out[s.a] = Object.assign({}, cell, { v: (base === base.toLowerCase() ? s.to.toLowerCase() : s.to) + rest });
+      return;
+    }
+    const pass = auPasses(s.rid, s.kind, s.ts);   // spunte di Area coordinatore › Automatiche
+    if(!pass || !(s.a in out) || !(s.b in out)) return;
+    const t = out[s.a]; out[s.a] = out[s.b]; out[s.b] = t;
+  });
+  return out;
+}
+
 // ═══ Reperibilità ══════════════════════════════════════════════════════════
-// AUTISTI — stesso ordine dell'app: Excel → titolari manuali → cessioni portale → fasce manuali admin.
+// AUTISTI — come l'app autisti (js/12-reperibilita.js, repBuild):
+//  titolari: casella "/R" dell'Excel (o fascia 13-20 delle righe 29-32) < admin_config/reperibilita.turni;
+//  fasce: del titolare, poi righe 29-32 dell'Excel (se il titolare non è stato cambiato nell'app),
+//  poi cessioni del portale (se passano le Automatiche) e cessioni del coordinatore.
 function buildAutRep(){
-  const tb = {};
-  Object.keys(AUT.repBase).forEach(k => tb[k] = AUT.repBase[k].slice());
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
   const ensure = (o,k) => o[k] || (o[k] = ['','','','']);
-  Object.keys(autRepManual.titolari || {}).sort().forEach(iso => {
-    const n = normAut(autRepManual.titolari[iso] || '');
-    const x = ensure(tb, iso); x[2] = n; x[3] = n;
-    const y = ensure(tb, addDays(iso,1)); y[0] = n; y[1] = n;
-  });
-  const days = {};
-  Object.keys(tb).forEach(k => days[k] = tb[k].slice());
-  Object.keys(autRepOverrides).forEach(k => {
-    const i = k.lastIndexOf('_'), iso = k.slice(0,i), s = +k.slice(i+1);
-    if(isNaN(s) || s < 0 || s > 3) return;
-    ensure(days, iso)[s] = autRepOverrides[k];
-  });
-  Object.keys(autRepManual.fasce || {}).forEach(k => {
-    const i = k.lastIndexOf('_'), iso = k.slice(0,i), s = +k.slice(i+1);
-    if(isNaN(s) || s < 0 || s > 3) return;
-    let v = normAut(autRepManual.fasce[k] || '');
-    if(!v) v = s >= 2 ? ((tb[iso]||[])[2] || '') : ((tb[addDays(iso,-1)]||[])[2] || '');
-    ensure(days, iso)[s] = v;
-  });
+  const turni = autRepDoc.turni || {};
   const tit = {};
-  Object.keys(tb).forEach(k => { if(tb[k][2]) tit[k] = tb[k][2]; });
+  Object.keys(AUT.days).forEach(iso => {
+    const day = AUT.days[iso];
+    for(const n of AUT.names){ const x = day[n]; if(x && [x.v, x.subV].some(isRepStr)) { tit[iso] = n; break; } }
+  });
+  Object.keys(AUT.repBase).forEach(iso => { const n = AUT.repBase[iso][2]; if(n && !tit[iso]) tit[iso] = n; });
+  Object.keys(turni).forEach(iso => { const k = isoOf(iso); if(k) tit[k] = normAut(turni[iso] || ''); });
+  Object.keys(tit).forEach(k => { if(!tit[k]) delete tit[k]; });
+  const days = {};
+  const put = (iso, s, n) => { ensure(days, iso)[s] = n; };
+  Object.keys(tit).forEach(x => { const t = tit[x], n = addDays(x, 1); put(x, 2, t); put(x, 3, t); put(n, 0, t); put(n, 1, t); });
+  Object.keys(AUT.repBase).forEach(iso => AUT.repBase[iso].forEach((nm, s) => {
+    const turn = s >= 2 ? iso : addDays(iso, -1);
+    if(has(turni, turn)) return;
+    if(nm) put(iso, s, nm);
+  }));
+  const ces = {};
+  Object.keys(autRepOverrides).forEach(k => {
+    const c = autRepOverrides[k], rid = auPortalId(c.requestId) ? c.requestId : '';
+    if(rid ? auPasses(rid, 'copertura_reperibilita', c.updatedAt) : autBibbia.autoSyncReperibilita !== false) ces[k] = c.newDriver;
+  });
+  const dc = autRepDoc.cessioni || {};
+  Object.keys(dc).forEach(id => {
+    const x = dc[id]; if(!x || !x.date || x.slotIndex === undefined || x.slotIndex === null) return;
+    const iso = isoOf(x.date); if(iso) ces[iso + '_' + (+x.slotIndex)] = normAut(x.newDriver || '');
+  });
+  Object.keys(ces).forEach(k => {
+    const i = k.lastIndexOf('_'), iso = k.slice(0,i), s = +k.slice(i+1);
+    if(isNaN(s) || s < 0 || s > 3 || !ces[k]) return;
+    put(iso, s, ces[k]);
+  });
   autRep = { tit, days };
 }
 // INFERMIERI — titolari: Excel "/R" (solo modalità Excel) < documento reperibilita.turni; poi cessioni.
@@ -913,13 +975,10 @@ function infCell(orig, iso){
 
 // ═══ Composizione turni ════════════════════════════════════════════════════
 function autWorkers(iso, code){
-  const day = AUT.days[iso]; if(!day) return null;
-  const swaps = autBibbia.autoApplyCambioTurno ? (autSwaps[iso] || []) : [];
+  const day = autDayCells(iso); if(!day) return null;
   const res = [];
   AUT.names.forEach(n => {
-    let src = n;
-    for(const s of swaps){ if(s.a === n){ src = s.b; break; } if(s.b === n){ src = s.a; break; } }
-    const info = autInterpret(day[src], iso);
+    const info = autInterpret(day[n], iso);
     info.work.forEach(w => { if(w.code === code) res.push({ name:n, key:n, diurno:!!w.diurno, hours:w.hours || '', rep: info.rep && code !== 'N' }); });
   });
   return res;
@@ -1567,18 +1626,29 @@ async function loadInfXlsx(){
 function isoOf(dateStr){ const p = String(dateStr || '').split('-'); return p.length === 3 ? ymd(new Date(+p[0], +p[1]-1, +p[2])) : null; }
 function applyAutOverrides(list){
   const m = {};
-  list.forEach(d => { if(!d || d.slotIndex === undefined || d.slotIndex === null) return; const iso = isoOf(d.date); if(iso) m[iso + '_' + (+d.slotIndex)] = normAut(d.newDriver || ''); });
+  list.forEach(d => { if(!d || d.slotIndex === undefined || d.slotIndex === null) return; const iso = isoOf(d.date); if(iso) m[iso + '_' + (+d.slotIndex)] = { newDriver: normAut(d.newDriver || ''), requestId: d.requestId || '', updatedAt: d.updatedAt || '' }; });
   autRepOverrides = m; buildAutRep();
 }
-function applyAutManual(d){
+function applyAutRepDoc(d){
   d = d || {};
-  autRepManual = { titolari: (d.titolari && typeof d.titolari === 'object') ? d.titolari : {}, fasce: (d.fasce && typeof d.fasce === 'object') ? d.fasce : {} };
+  autRepDoc = { turni: (d.turni && typeof d.turni === 'object') ? d.turni : {}, cessioni: (d.cessioni && typeof d.cessioni === 'object') ? d.cessioni : {} };
   buildAutRep();
 }
-function applyAutBibbia(d){ autBibbia = Object.assign({ autoApplyCambioTurno:false }, d || {}); }
+function applyAutAuto(cfg, done){
+  if(cfg !== undefined) autAuto.cfg = cfg || {};
+  if(done !== undefined) autAuto.done = (done && done.r && typeof done.r === 'object') ? done.r : {};
+  buildAutRep();
+}
+function applyAutBibbia(d){ autBibbia = Object.assign({ autoApplyCambioTurno:false, autoSyncReperibilita:true }, d || {}); buildAutRep(); }
+// cambi turno del portale; driverB vuoto + toShift M/P = il diurnista passa da solo dalla mattina al pomeriggio (o al contrario)
 function applyAutSwaps(list){
   const m = {};
-  list.forEach(d => { if(!d || !d.driverA || !d.driverB) return; const iso = isoOf(d.date); if(iso) (m[iso] = m[iso] || []).push({ a: normAut(d.driverA), b: normAut(d.driverB) }); });
+  list.forEach(d => {
+    if(!d || !d.date || !d.driverA) return;
+    const to = String(d.toShift || '').toUpperCase(); if(!d.driverB && !/^[MP]$/.test(to)) return;
+    const iso = isoOf(d.date); if(!iso) return;
+    (m[iso] = m[iso] || []).push({ a: normAut(d.driverA), b: d.driverB ? normAut(d.driverB) : '', to: d.driverB ? '' : to, rid: d.requestId || '', kind: d.kind || 'cambio_turno', ts: d.updatedAt || '' });
+  });
   autSwaps = m;
 }
 function applyAutCoperture(items){ autCoperture = items.map(x => normCopertura(x.data, x.id, normAut)).filter(Boolean); }
@@ -1611,7 +1681,10 @@ function startAutFirebase(){
   const fail = e => { console.error('Firebase autisti:', e); setStatus('autFb','err', e.code || e.message); };
   const docs = snap => { const a = []; snap.forEach(doc => a.push(doc.data())); return a; };
   dbAut.collection('reperibilita_overrides').onSnapshot(snap => { applyAutOverrides(docs(snap)); setStatus('autFb','ok'); }, fail);
-  dbAut.collection('admin_config').doc('reperibilita_manuale').onSnapshot(doc => { applyAutManual(doc.exists ? doc.data() : {}); scheduleRender(); }, fail);
+  dbAut.collection('admin_config').doc('reperibilita').onSnapshot(doc => { applyAutRepDoc(doc.exists ? doc.data() : {}); scheduleRender(); }, fail);
+  const warn = e => console.warn('Automatiche autisti non lette (valgono le regole di base):', e);
+  dbAut.collection('admin_config').doc('automazioni').onSnapshot(doc => { applyAutAuto(doc.exists ? doc.data() : {}, undefined); scheduleRender(); }, warn);
+  dbAut.collection('admin_config').doc('automazioni_fatte').onSnapshot(doc => { applyAutAuto(undefined, doc.exists ? doc.data() : {}); scheduleRender(); }, warn);
   dbAut.collection('admin_config').doc('bibbia').onSnapshot(doc => { applyAutBibbia(doc.exists ? doc.data() : {}); scheduleRender(); }, fail);
   dbAut.collection('turno_overrides').onSnapshot(snap => { applyAutSwaps(docs(snap)); scheduleRender(); }, fail);
   dbAut.collection('admin_config').doc('monitor_rubrica').onSnapshot(doc => { if(doc.exists) applyRubrica(doc.data()); scheduleRender(); }, e => console.warn('Rubrica non letta da Firebase:', e));
@@ -1762,10 +1835,11 @@ async function restCached(fn, cfg, path, minuti, opzionale){
 async function restLoadOnce(){
   const A = FB_AUT, I = FB_INF, S = REST_FRESCO.svelto, L = REST_FRESCO.lento;
   try {
-    const [ov, man, bib, sw, cop, rub, nt] = await Promise.all([restCached(restList, A, 'reperibilita_overrides', S), restCached(restDoc, A, 'admin_config/reperibilita_manuale', S), restCached(restDoc, A, 'admin_config/bibbia', L),
-      restCached(restList, A, 'turno_overrides', S), restCached(restList, A, 'reperibilita_coperture', L, true), restCached(restDoc, A, 'admin_config/monitor_rubrica', L, true), restCached(restDoc, A, 'admin_config/monitor_note', L, true)]);
+    const [ov, rd, bib, sw, cop, rub, nt, auc, aud] = await Promise.all([restCached(restList, A, 'reperibilita_overrides', S), restCached(restDoc, A, 'admin_config/reperibilita', S), restCached(restDoc, A, 'admin_config/bibbia', L),
+      restCached(restList, A, 'turno_overrides', S), restCached(restList, A, 'reperibilita_coperture', L, true), restCached(restDoc, A, 'admin_config/monitor_rubrica', L, true), restCached(restDoc, A, 'admin_config/monitor_note', L, true),
+      restCached(restDoc, A, 'admin_config/automazioni', L, true), restCached(restDoc, A, 'admin_config/automazioni_fatte', S, true)]);
     applyNote(nt || {});
-    applyAutOverrides(ov.map(x => x.data)); applyAutManual(man); applyAutBibbia(bib); applyAutSwaps(sw.map(x => x.data));
+    applyAutAuto(auc || {}, aud || {}); applyAutSwaps(sw.map(x => x.data)); applyAutBibbia(bib); applyAutRepDoc(rd); applyAutOverrides(ov.map(x => x.data));
     if(cop) applyAutCoperture(cop); if(rub) applyRubrica(rub);
     setStatus('autFb','ok');
   } catch(e){ console.error('Autisti (REST):', e); setStatus('autFb','err', e.message); }
