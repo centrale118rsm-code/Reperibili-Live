@@ -568,6 +568,7 @@ let autRepDoc = { turni:{}, cessioni:{} };                        // admin_confi
 let autSwaps = {};                   // "YYYY-MM-DD" -> [{a,b}] cambi turno, oppure [{a,to}] passaggio mattina ⇄ pomeriggio
 let autBibbia = { autoApplyCambioTurno:false, autoSyncReperibilita:true };
 let autAuto = { cfg:{}, done:{} };   // admin_config/automazioni e automazioni_fatte (Area coordinatore › Automatiche)
+let autSettings = null, autMonthDocs = {}, autMonthUnsubs = [], autMonthKeysWatched = '';   // turni "solo app" (admin_config/settings, turni_AAAA-MM)
 let autRep = { tit:{}, days:{} };    // calcolato: titolari base + fasce effettive (per data ISO)
 // Infermieri
 let INF_NS = null;
@@ -583,7 +584,7 @@ let infCoperture = [];               // campo "coperture" del documento infermie
 let infRep = { tit:{}, days:{} };
 // Stato sorgenti, per il piè di pagina
 const STATUS = {
-  autXlsx:{ s:'wait', t:null, label:'Excel autisti' },
+  autXlsx:{ s:'wait', t:null, label:'Turni autisti' },
   autFb:{ s:'wait', t:null, label:'Firebase autisti' },
   infCfg:{ s:'wait', t:null, label:'Impostazioni infermieri' },
   infData:{ s:'wait', t:null, label:'Turni infermieri' },
@@ -877,7 +878,8 @@ function buildAutRep(){
   const ensure = (o,k) => o[k] || (o[k] = ['','','','']);
   const turni = autRepDoc.turni || {};
   const tit = {};
-  Object.keys(AUT.days).forEach(iso => {
+  // "/R" nella casella: vale solo per i turni dall'Excel (nell'app "solo app" i titolari stanno in reperibilita.turni)
+  if(autMode() !== 'firebase') Object.keys(AUT.days).forEach(iso => {
     const day = AUT.days[iso];
     for(const n of AUT.names){ const x = day[n]; if(x && [x.v, x.subV].some(isRepStr)) { tit[iso] = n; break; } }
   });
@@ -1604,8 +1606,10 @@ function loadCache(){
 
 // ═══ Caricamento Excel ═════════════════════════════════════════════════════
 async function loadAutXlsx(){
+  if(autMode() === 'firebase') return;   // turni solo nell'app: l'Excel non conta più
   try {
     const raw = await fetchSheetRaw(CFG.AUT_XLSX);
+    if(autMode() === 'firebase') return;
     const p = parseAutistiRaw(raw);
     if(!p.names.length) throw new Error('nessun autista trovato nel file');
     AUT = Object.assign(p, { loadedAt: new Date() });
@@ -1651,6 +1655,51 @@ function applyAutSwaps(list){
   });
   autSwaps = m;
 }
+// ═══ Turni autisti "solo app" ═════════════════════════════════════════════
+// Come per gli infermieri: con admin_config/settings.dataSource = 'firebase' i turni vivono solo
+// nell'app, un documento al mese admin_config/turni_AAAA-MM con la mappa cells
+// { "NOME__DICEMBRE-10": { v, subV } }; l'Excel non viene più letto. Le reperibilità stanno in
+// admin_config/reperibilita (titolari e cessioni), come già sopra.
+function autMode(){ return autSettings && autSettings.dataSource === 'firebase' ? 'firebase' : 'excel'; }
+function autOpConfig(){
+  const c = (autSettings && autSettings.operatorConfig) || {};
+  return { hidden: c.hidden || {}, removed: c.removed || {}, added: Array.isArray(c.added) ? c.added : [], baseNames: Array.isArray(c.baseNames) ? c.baseNames : [] };
+}
+function autMonthList(){ const t = NOW(); return [-1,0,1].map(o => new Date(t.getFullYear(), t.getMonth() + o, 1)).map(d => ({ y: d.getFullYear(), m: d.getMonth(), id: `turni_${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}` })); }
+function applyAutSettings(d){ autSettings = d || {}; buildAutFromFb(); }
+function applyAutMonth(id, y, m, data){ autMonthDocs[id] = { y, m, cells: (data && data.cells) || {} }; buildAutFromFb(); }
+function buildAutFromFb(){
+  if(autMode() !== 'firebase' || !Object.keys(autMonthDocs).length) return;
+  const oc = autOpConfig(), today = ymd(NOW());
+  const all = oc.baseNames.map(n => String(n).toUpperCase().trim());
+  oc.added.forEach(o => { const n = String((o && o.name) || '').trim().toUpperCase(); if(n && !all.includes(n)) all.push(n); });
+  const orig = all.filter(n => { if(oc.removed[n]) return false; const h = oc.hidden[n]; return !(h && !(h.until && today > h.until)); });
+  const names = orig.map(normAut), days = {};
+  Object.keys(autMonthDocs).forEach(id => {
+    const { y, m, cells } = autMonthDocs[id], dim = new Date(y, m + 1, 0).getDate();
+    for(let d = 1; d <= dim; d++){
+      const day = days[ymd(new Date(y, m, d))] = {};
+      orig.forEach((o, i) => {
+        const k = o + '__' + MONTHS[m] + '-' + d, c = cells[k] || cells[k + '@' + y] || null;
+        day[names[i]] = c ? { v: c.v || '', subV: c.subV || '', customMinutes: c.customMinutes } : { v:'', subV:'' };
+      });
+    }
+  });
+  AUT = { days, repBase:{}, names, loadedAt: new Date() };
+  buildAutRep(); saveCache(); setStatus('autXlsx','ok','solo app');
+}
+function watchAutMonths(){
+  if(!dbAut || autMode() !== 'firebase') return;
+  const list = autMonthList(), keys = list.map(x => x.id).join(',');
+  if(keys === autMonthKeysWatched) return;
+  autMonthUnsubs.forEach(u => u()); autMonthUnsubs = []; autMonthKeysWatched = keys; autMonthDocs = {};
+  list.forEach(({ y, m, id }) => {
+    autMonthUnsubs.push(dbAut.collection('admin_config').doc(id).onSnapshot(doc => {
+      if(!doc.exists && doc.metadata.fromCache) return;
+      applyAutMonth(id, y, m, doc.exists ? doc.data() : {}); scheduleRender();
+    }, e => { console.error('Turni autisti ' + id, e); setStatus('autXlsx','err', e.code || e.message); }));
+  });
+}
 function applyAutCoperture(items){ autCoperture = items.map(x => normCopertura(x.data, x.id, normAut)).filter(Boolean); }
 function applyRubrica(d){ if(d && rubSetFrom(d, 'firebase')) { try { localStorage.setItem('monitor118_rubrica', JSON.stringify(RUBRICA)); } catch(e) {} } }
 function applyInfRepDoc(d){
@@ -1681,6 +1730,11 @@ function startAutFirebase(){
   const fail = e => { console.error('Firebase autisti:', e); setStatus('autFb','err', e.code || e.message); };
   const docs = snap => { const a = []; snap.forEach(doc => a.push(doc.data())); return a; };
   dbAut.collection('reperibilita_overrides').onSnapshot(snap => { applyAutOverrides(docs(snap)); setStatus('autFb','ok'); }, fail);
+  dbAut.collection('admin_config').doc('settings').onSnapshot(doc => {
+    applyAutSettings(doc.exists ? doc.data() : {});
+    if(autMode() === 'firebase') watchAutMonths(); else { autMonthUnsubs.forEach(u => u()); autMonthUnsubs = []; autMonthKeysWatched = ''; loadAutXlsx(); }
+    scheduleRender();
+  }, fail);
   dbAut.collection('admin_config').doc('reperibilita').onSnapshot(doc => { applyAutRepDoc(doc.exists ? doc.data() : {}); scheduleRender(); }, fail);
   const warn = e => console.warn('Automatiche autisti non lette (valgono le regole di base):', e);
   dbAut.collection('admin_config').doc('automazioni').onSnapshot(doc => { applyAutAuto(doc.exists ? doc.data() : {}, undefined); scheduleRender(); }, warn);
@@ -1840,9 +1894,16 @@ async function restLoadOnce(){
       restCached(restDoc, A, 'admin_config/automazioni', L, true), restCached(restDoc, A, 'admin_config/automazioni_fatte', S, true)]);
     applyNote(nt || {});
     applyAutAuto(auc || {}, aud || {}); applyAutSwaps(sw.map(x => x.data)); applyAutBibbia(bib); applyAutRepDoc(rd); applyAutOverrides(ov.map(x => x.data));
+    // turni "solo app": i mesi da Firebase al posto dell'Excel
+    autSettings = (await restCached(restDoc, A, 'admin_config/settings', L)) || {};
+    if(autMode() === 'firebase'){
+      const ms = autMonthList(), docs = await Promise.all(ms.map(x => restCached(restDoc, A, 'admin_config/' + x.id, S)));
+      autMonthDocs = {}; ms.forEach((x, i) => { autMonthDocs[x.id] = { y: x.y, m: x.m, cells: (docs[i] && docs[i].cells) || {} }; });
+      buildAutFromFb();
+    } else await loadAutXlsx();
     if(cop) applyAutCoperture(cop); if(rub) applyRubrica(rub);
     setStatus('autFb','ok');
-  } catch(e){ console.error('Autisti (REST):', e); setStatus('autFb','err', e.message); }
+  } catch(e){ console.error('Autisti (REST):', e); setStatus('autFb','err', e.message); if(autMode() !== 'firebase') await loadAutXlsx(); }
   try {
     INF_NS = await detectInfNs();
     infSettings = (await restCached(restDoc, I, 'infermieri26_config/' + INF_NS + 'settings', L)) || {};
@@ -1888,7 +1949,7 @@ function boot(){
   loadAutXlsx();
   startAutFirebase();
   startInfFirebase();
-  setInterval(() => { reloadAll(); if(dbInf && infMode() === 'firebase') watchInfMonths(); }, CFG.EXCEL_REFRESH_MIN * 60000);
+  setInterval(() => { reloadAll(); if(dbInf && infMode() === 'firebase') watchInfMonths(); watchAutMonths(); }, CFG.EXCEL_REFRESH_MIN * 60000);
   document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') { keepAwake(); renderAll(); } });
   ['mousemove','pointerdown','keydown','touchstart'].forEach(ev => document.addEventListener(ev, poke, { passive:true }));
   document.addEventListener('dblclick', e => { if(!e.target.closest('.pn')) toggleFullscreen(); });
@@ -1945,7 +2006,7 @@ function bootFinestra(){
   loadAutXlsx();
   startAutFirebase();
   startInfFirebase();
-  setInterval(() => { reloadAll(); if(dbInf && infMode() === 'firebase') watchInfMonths(); }, CFG.EXCEL_REFRESH_MIN * 60000);
+  setInterval(() => { reloadAll(); if(dbInf && infMode() === 'firebase') watchInfMonths(); watchAutMonths(); }, CFG.EXCEL_REFRESH_MIN * 60000);
   window.addEventListener('resize', () => { clearTimeout(window.__fitT); window.__fitT = setTimeout(() => fitTexts(), 200); });
   try { document.fonts.ready.then(() => fitTexts()); } catch(e) {}
 }
@@ -1957,10 +2018,9 @@ function bootSfondo(){
   bootDone = true; document.getElementById('boot').classList.add('gone');
   loadView(); rubLoadLocal(); loadCache(); applyView();
   startClock();
-  loadAutXlsx();
-  restLoadOnce();
+  restLoadOnce();   // legge anche le impostazioni: l'Excel autisti solo se i turni non sono ancora "solo app"
   // aperta in un browser normale continua ad aggiornarsi; per la "foto" basta il primo caricamento
-  setInterval(() => { loadAutXlsx(); restLoadOnce(); }, 60000);
+  setInterval(() => { restLoadOnce(); }, 60000);
   try { document.fonts.ready.then(() => fitTexts()); } catch(e) {}
 }
 if(typeof window !== 'undefined' && typeof document !== 'undefined' && !window.__MONITOR_TEST__) boot();
