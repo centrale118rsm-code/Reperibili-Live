@@ -361,7 +361,7 @@ body.sf2.sfondo .reps-row.has-note .reps-col .kicker{align-self:flex-start}
 body.sf2.sfondo .reps-row.has-note .reps{width:max-content!important}
 body.sf2.sfondo .reps-row.has-note .note-col{flex:1 1 0;min-width:calc(var(--u) * 150px)}
 body.sf2 .fasce-wrap{display:block}
-body.sf2 .icon-space{display:flex;flex:0 0 auto;height:128px;margin-top:auto;gap:28px;align-items:flex-end;padding-left:4px}
+body.sf2 .icon-space{display:flex;flex:0 0 auto;margin-top:auto;gap:calc(var(--u) * 12px);align-items:stretch}
 /* sullo sfondo le icone vere stanno accanto al riquadro PC: le due colonne arrivano fin poco sopra quel riquadro */
 body.sf2:not(.finestra) .icon-space{display:none}
 body.sf2:not(.finestra) .lcol{padding-bottom:var(--info-space, 1.6vh)}
@@ -410,8 +410,11 @@ body.sf2 .rep-x{justify-content:center}
 .fs .ced{color:#fbbf24}
 .fs .ced small{font-size:.62em;font-weight:600;color:var(--tx3);text-transform:none;margin-left:.45em}
 /* icone dei turni: sullo sfondo lo spazio resta libero (ci vanno le icone vere del desktop); nella finestra sono link */
-.icon-space a{display:flex;flex-direction:column;align-items:center;gap:6px;color:var(--tx);text-decoration:none;font-size:13px;font-weight:600;text-align:center;width:84px}
-.icon-space img{width:56px;height:56px;border-radius:12px}
+.icon-space a{flex:1 1 0;min-width:0;display:flex;align-items:center;justify-content:center;gap:calc(var(--u) * 10px);padding:calc(var(--u) * 12px) calc(var(--u) * 14px);
+  border:1px solid var(--hair);border-left:calc(var(--u) * 5px) solid var(--bar,var(--inf));border-radius:calc(var(--u) * 9px);background:#0b1018;
+  color:var(--tx);text-decoration:none;font-size:calc(var(--u) * 17px);font-weight:700;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
+.icon-space a:hover{background:#121a27}
+.icon-space a span{color:var(--tx3);font-weight:600}
 /* finestra senza bordi: la colonna occupa tutta la finestra */
 body.finestra{--tb:0px;--info-space:2.4vh}
 body.finestra:not(.area-quarto){--area-w:calc(100vw - 4.4vw);--col-r:2.2vw}
@@ -1242,7 +1245,7 @@ function fitPanel(){
     };
     if(rb){
       // pannello più largo solo se serve: la colonna dei codici deve starci e quella di sinistra restare comoda (almeno 470 px)
-      const aree = [null, 'min(62vw, 1000px)', 'min(72vw, 1100px)'], tentativi = [];
+      const aree = FINESTRA ? [null] : [null, 'min(62vw, 1000px)', 'min(72vw, 1100px)'], tentativi = [];   // finestra: sempre a tutta larghezza, niente vuoto a sinistra
       aree.forEach(a => { tentativi.push([false, .40, a], [true, .50, a]); });
       let fatto = false;
       for(const t of tentativi){ if(prova(...t) > 0 && l.clientWidth >= 470){ fatto = true; break; } }
@@ -1969,10 +1972,9 @@ function buildLayout2(){
   main.prepend(l); main.append(r);
   document.body.classList.add('sf2');
   if(FINESTRA){
-    const ic = 'turni-118.png';
     document.getElementById('icon-space').innerHTML =
-      `<a href="https://centrale118rsm-code.github.io/Turni-Autisti-2026-Rsm/" target="_blank" rel="noopener"><img src="${ic}" alt="">Turni Autisti</a>` +
-      `<a href="https://centrale118rsm-code.github.io/Turni-Infermieri-2026/" target="_blank" rel="noopener"><img src="${ic}" alt="">Turni Infermieri</a>`;
+      `<a style="--bar:var(--aut)" href="https://centrale118rsm-code.github.io/Turni-Autisti-2026-Rsm/" target="_blank" rel="noopener">Turni Autisti <span>&#8599;</span></a>` +
+      `<a style="--bar:var(--inf)" href="https://centrale118rsm-code.github.io/Turni-Infermieri-2026/" target="_blank" rel="noopener">Turni Infermieri <span>&#8599;</span></a>`;
   }
 }
 // Fasce del turno di reperibilità in corso (dalle 13:00 alle 13:00 del giorno dopo), autista e infermiere
