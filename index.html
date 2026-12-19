@@ -366,6 +366,16 @@ body.sf2 .icon-space{display:flex;flex:0 0 auto;margin-top:auto;gap:calc(var(--u
 body.sf2:not(.finestra) .icon-space{display:none}
 body.sf2:not(.finestra) .lcol{padding-bottom:var(--info-space, 1.6vh)}
 body.sf2 #rubsf{border:0!important;padding:0!important;font-size:max(13px, calc(var(--u) * 15px))!important}
+/* finestra: la lista dei codici sta in una barra verticale «Codici operatori», chiusa all'apertura; un clic la apre o la chiude */
+#rubtab{display:none}
+body.finestra.rub #rubtab{display:flex;align-items:center;justify-content:center;flex:0 0 auto;align-self:stretch;writing-mode:vertical-rl;cursor:pointer;
+  font:inherit;font-weight:700;font-size:calc(var(--u) * 14px);letter-spacing:.18em;text-transform:uppercase;color:var(--tx2);background:#0b1018;
+  border:1px solid var(--hair);border-radius:calc(var(--u) * 9px);padding:calc(var(--u) * 14px) calc(var(--u) * 9px);white-space:nowrap}
+body.finestra.rub #rubtab:hover{color:var(--tx);background:#121a27}
+body.finestra.rub #rubtab::after{content:"\25C2";margin-top:.6em;font-size:1.1em}
+body.finestra.rub.rub-closed #rubtab::after{content:"\25B8"}
+body.finestra.rub .rcol{flex-direction:row!important;gap:calc(var(--u) * 10px)}
+body.finestra.rub.rub-closed #rubsf{display:none!important}
 .rbs.vert{display:flex;flex-direction:column;gap:calc(var(--u) * 14px)}
 .rbs.vert .rbs-col{gap:calc(var(--u) * 2px)}
 .rbs.vert .vsplit{display:flex;gap:calc(var(--u) * 18px)}
@@ -1243,7 +1253,8 @@ function fitPanel(){
       RUB_VSPLIT = split; renderRubrica(); r.style.maxWidth = (frac * 100) + '%';
       const u = best(okR, 13 / 15, 1.7); return okR(u) ? u : -1;
     };
-    if(rb){
+    if(FINESTRA && body.classList.contains('rub-closed')){ body.style.removeProperty('--area-w'); r.style.maxWidth = ''; }
+    else if(rb){
       // pannello più largo solo se serve: la colonna dei codici deve starci e quella di sinistra restare comoda (almeno 470 px)
       const aree = FINESTRA ? [null] : [null, 'min(62vw, 1000px)', 'min(72vw, 1100px)'], tentativi = [];   // finestra: sempre a tutta larghezza, niente vuoto a sinistra
       aree.forEach(a => { tentativi.push([false, .40, a], [true, .50, a]); });
@@ -1968,7 +1979,9 @@ function buildLayout2(){
   const l = document.createElement('div'); l.className = 'lcol';
   const r = document.createElement('div'); r.className = 'rcol';
   l.append(main.querySelector('.clock-col'), main.querySelector('.data-col'), document.getElementById('icon-space'));
-  r.append(document.getElementById('rubsf'));
+  const tab = document.createElement('button'); tab.id = 'rubtab'; tab.type = 'button'; tab.textContent = 'Codici operatori';
+  tab.onclick = () => { const c = document.body.classList.toggle('rub-closed'); try { localStorage.setItem('rl_codici_aperti', c ? '0' : '1'); } catch(e){} fitPanel(); };
+  r.append(tab, document.getElementById('rubsf'));
   main.prepend(l); main.append(r);
   document.body.classList.add('sf2');
   if(FINESTRA){
@@ -2002,6 +2015,7 @@ function renderFasce(now){
 function bootFinestra(){
   document.documentElement.classList.add('nero');
   document.body.classList.add('sfondo', 'finestra');
+  try { if(localStorage.getItem('rl_codici_aperti') !== '1') document.body.classList.add('rub-closed'); } catch(e){ document.body.classList.add('rub-closed'); }
   bootDone = true; loadView(); buildLayout2(); document.getElementById('boot').classList.add('gone');
   loadView(); rubLoadLocal(); loadCache(); applyView();
   startClock();
